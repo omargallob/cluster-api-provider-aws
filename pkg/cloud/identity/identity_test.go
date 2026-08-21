@@ -238,15 +238,22 @@ func TestAWSRolePrincipalTypeProvider_ClearsCredentialCacheOnInvalidClientTokenI
 		Code:    "InvalidClientTokenId",
 		Message: "The security token included in the request is invalid",
 	}
+
+	// five failed attempts should result in clearing the cache and returning the error
+	stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(nil, invalidTokenErr)
+	stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(nil, invalidTokenErr)
+	stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(nil, invalidTokenErr)
+	stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(nil, invalidTokenErr)
+	stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(nil, invalidTokenErr)
 	stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(nil, invalidTokenErr)
 
 	_, err := roleProvider.Retrieve(context.TODO())
-	g.Expect(err).To(HaveOccurred())
 	g.Expect(err.Error()).To(ContainSubstring("InvalidClientTokenId"))
 	// Credentials cache should be cleared
 	g.Expect(roleProvider.credentials).To(BeNil())
 
-	// Second call: succeed — proves the cache was cleared and a fresh attempt is made
+	stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(nil, invalidTokenErr)
+	// Second call: succeed — proves call was retried
 	stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(&sts.AssumeRoleOutput{
 		Credentials: &ststypes.Credentials{
 			AccessKeyId:     aws.String("new-key"),
@@ -257,7 +264,7 @@ func TestAWSRolePrincipalTypeProvider_ClearsCredentialCacheOnInvalidClientTokenI
 	}, nil)
 
 	creds, err := roleProvider.Retrieve(context.TODO())
-	g.Expect(err).To(BeNil())
+	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(creds.AccessKeyID).To(Equal("new-key"))
 }
 

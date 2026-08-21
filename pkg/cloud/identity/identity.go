@@ -72,6 +72,53 @@ func NewAWSStaticPrincipalTypeProvider(identity *infrav1.AWSClusterStaticIdentit
 	}
 }
 
+// retryableAssumeRoleProvider wraps stscreds.AssumeRoleProvider to implement
+// HandleFailRefreshCredentialsCacheStrategy for handling transient IAM
+// eventual consistency errors.
+type retryableAssumeRoleProvider struct {
+	*stscreds.AssumeRoleProvider
+	maxRetries int
+	retryDelay time.Duration
+}
+
+// newRetryableAssumeRoleProvider creates a provider that retries on InvalidClientTokenId errors.
+func newRetryableAssumeRoleProvider(provider *stscreds.AssumeRoleProvider) *retryableAssumeRoleProvider {
+	return &retryableAssumeRoleProvider{
+		AssumeRoleProvider: provider,
+		maxRetries:         5,
+		retryDelay:         2 * time.Second,
+	}
+}
+
+// HandleFailToRefresh implements aws.HandleFailRefreshCredentialsCacheStrategy.
+// It retries AssumeRole calls that fail with InvalidClientTokenId, which occurs
+// when IAM credentials haven't propagated yet (eventual consistency).
+func (p *retryableAssumeRoleProvider) HandleFailToRefresh(ctx context.Context, _ aws.Credentials, err error) (aws.Credentials, error) {
+	if !IsInvalidClientTokenIDError(err) {
+		return aws.Credentials{}, err
+	}
+
+	var invalTokenErr = err
+	for range p.maxRetries {
+		select {
+		case <-ctx.Done():
+			return aws.Credentials{}, ctx.Err()
+		case <-time.After(p.retryDelay):
+		}
+
+		creds, err := p.AssumeRoleProvider.Retrieve(ctx)
+		if err == nil {
+			return creds, nil
+		}
+
+		if !IsInvalidClientTokenIDError(err) {
+			return aws.Credentials{}, err
+		}
+	}
+
+	return aws.Credentials{}, invalTokenErr
+}
+
 // GetAssumeRoleCredentialsCache will return the CredentialsCache of a given AWSRolePrincipalTypeProvider.
 func GetAssumeRoleCredentialsCache(ctx context.Context, roleIdentityProvider *AWSRolePrincipalTypeProvider, optFns []func(*config.LoadOptions) error) (*aws.CredentialsCache, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, optFns...)
@@ -97,8 +144,9 @@ func GetAssumeRoleCredentialsCache(ctx context.Context, roleIdentityProvider *AW
 			o.Client = roleIdentityProvider.stsClient
 		}
 	})
+	retryableProvider := newRetryableAssumeRoleProvider(credsProvider)
 
-	return aws.NewCredentialsCache(credsProvider), nil
+	return aws.NewCredentialsCache(retryableProvider), nil
 }
 
 // NewAWSRolePrincipalTypeProvider will create a new AWSRolePrincipalTypeProvider from an AWSClusterRoleIdentity.
